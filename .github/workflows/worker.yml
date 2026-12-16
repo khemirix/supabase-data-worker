@@ -1,0 +1,75 @@
+name: Supabase data worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "run | dry_run | pause | resume | status"
+        type: choice
+        options:
+          - run
+          - dry_run
+          - pause
+          - resume
+          - status
+        default: run
+      batch_size:
+        description: "Records per batch (1-500)"
+        type: string
+        default: "100"
+      max_batches:
+        description: "Maximum batches per run"
+        type: string
+        default: "10"
+      max_records:
+        description: "Maximum records per run"
+        type: string
+        default: "1000"
+  schedule:
+    # Every 15 minutes. Each run is bounded and resumes from the Supabase checkpoint.
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  # Never let two runs process the same records at the same time.
+  group: supabase-data-worker
+  cancel-in-progress: false
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
+      TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+      WORKER_NAME: unmatched_enrichment
+      MODE: ${{ github.event.inputs.mode || 'run' }}
+      BATCH_SIZE: ${{ github.event.inputs.batch_size || '100' }}
+      MAX_BATCHES: ${{ github.event.inputs.max_batches || '10' }}
+      MAX_RECORDS: ${{ github.event.inputs.max_records || '1000' }}
+      WORKER_REASONS: tmdb_not_identified_no_api_key
+      LOG_LEVEL: INFO
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Offline tests
+        run: pytest -q
+
+      - name: Run worker
+        run: python -m worker.main

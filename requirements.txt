@@ -1,0 +1,2 @@
+# Runtime dependencies: none.
+# The worker uses only the Python 3.12+ standard library.
