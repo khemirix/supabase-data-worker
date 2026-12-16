@@ -157,7 +157,9 @@ This is useful for reviewing match quality before the migration is applied.
 
 The workflow:
 
-- runs every 15 minutes (`*/15 * * * *`) and on manual dispatch;
+- runs every 15 minutes at minutes 7, 22, 37, and 52
+  (`7,22,37,52 * * * *`), offset from the top of the hour to reduce GitHub
+  scheduler delays, and on manual dispatch;
 - is permanent: the worker never disables the schedule, and there is no
   automatic shutdown path;
 - has a concurrency group so two runs cannot overlap;

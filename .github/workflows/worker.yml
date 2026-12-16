@@ -26,8 +26,10 @@ on:
         type: string
         default: "1000"
   schedule:
-    # Every 15 minutes. Each run is bounded and resumes from the Supabase checkpoint.
-    - cron: "*/15 * * * *"
+    # Every 15 minutes, offset from the top of the hour. GitHub's scheduler is
+    # best-effort and can delay or drop runs during high load at :00.
+    # Each run is bounded and resumes from the Supabase checkpoint.
+    - cron: "7,22,37,52 * * * *"
 
 permissions:
   contents: read

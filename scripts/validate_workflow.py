@@ -21,7 +21,7 @@ def main() -> int:
     assert triggers is not None, "missing 'on:' section"
     assert "workflow_dispatch" in triggers, "missing workflow_dispatch"
     assert "schedule" in triggers, "missing schedule"
-    assert triggers["schedule"][0]["cron"] == "*/15 * * * *", "unexpected cron"
+    assert triggers["schedule"][0]["cron"] == "7,22,37,52 * * * *", "unexpected cron"
 
     inputs = triggers["workflow_dispatch"]["inputs"]
     assert set(inputs) == {"mode", "batch_size", "max_batches", "max_records"}, inputs
