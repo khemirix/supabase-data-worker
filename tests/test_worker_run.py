@@ -1,7 +1,10 @@
+import pytest
+
 from conftest import FakeTMDB, FakeWriter, make_config, make_row, transient_error
 
 from worker.checkpoint import CheckpointStore, WorkerState
-from worker.main import run_worker
+from worker.main import _load_pending_work, run_worker
+from worker.supabase_client import SupabaseError
 
 
 def movie(tmdb_id, title, year):
@@ -222,3 +225,117 @@ def test_invalid_record_is_counted_not_written():
 
     assert stats.invalid_records == 1
     assert not any(call[0] in {"move_share", "mark_unmatched"} for call in writer.calls)
+
+
+def test_idle_run_makes_no_database_changes():
+    writer = FakeWriter(batches=[], failures=[])
+    checkpoint = CheckpointStore(writer, "w")
+    config = make_config(mode="run", batch_size=10, max_batches=1)
+    state = WorkerState(worker_name="w", cursor_id=42)
+
+    stats = run_worker(
+        config, tmdb=matched_tmdb(), writer=writer, checkpoint=checkpoint,
+        state=state,
+    )
+
+    assert stats.records_discovered == 0
+    assert stats.records_processed == 0
+    assert stats.checkpoint_position == 42
+    assert stats.next_execution_recommendation.startswith("No eligible records")
+    assert writer.states == []
+    assert writer.failures_recorded == []
+    assert writer.failures_cleared == []
+    assert writer.cache_entries == {}
+    assert not any(
+        call[0] in {"move_share", "mark_unmatched", "set_state", "record_failure", "clear_failure"}
+        for call in writer.calls
+    )
+
+
+def test_new_record_after_idle_is_discovered():
+    writer = FakeWriter(batches=[], failures=[])
+    checkpoint = CheckpointStore(writer, "w")
+    config = make_config(mode="run", batch_size=10, max_batches=1)
+    state = WorkerState(worker_name="w", cursor_id=0)
+
+    idle = run_worker(
+        config, tmdb=matched_tmdb(), writer=writer, checkpoint=checkpoint,
+        state=state,
+    )
+    assert idle.records_processed == 0
+    assert writer.states == []
+
+    writer._batches.append([
+        make_row(
+            id=101,
+            share_key="new101",
+            share_url="https://www.febbox.com/share/new101",
+            cleaned_title="The Matrix",
+        )
+    ])
+    state_after_idle = checkpoint.load()
+    assert state_after_idle.cursor_id == 0
+
+    stats = run_worker(
+        config, tmdb=matched_tmdb(), writer=writer, checkpoint=checkpoint,
+        state=state_after_idle,
+    )
+
+    assert stats.records_discovered == 1
+    assert stats.records_processed == 1
+    assert stats.checkpoint_position == 101
+    assert writer.state["cursor_id"] == 101
+    assert any(call[0] == "move_share" for call in writer.calls)
+
+
+def test_transient_ledger_error_is_not_an_empty_queue():
+    writer = FakeWriter(batches=[], failures=[])
+
+    def fail_ledger(limit):
+        raise transient_error("ledger unavailable")
+
+    writer.list_failures = fail_ledger
+    checkpoint = CheckpointStore(writer, "w")
+    config = make_config(mode="run", batch_size=10, max_batches=1)
+
+    with pytest.raises(SupabaseError):
+        run_worker(
+            config, tmdb=matched_tmdb(), writer=writer, checkpoint=checkpoint,
+            state=WorkerState(worker_name="w", cursor_id=0),
+        )
+
+    assert writer.states == []
+
+
+def test_transient_batch_error_is_not_an_empty_queue():
+    writer = FakeWriter(batches=[], failures=[])
+
+    def fail_batch(after_id, limit, reasons):
+        raise transient_error("batch fetch unavailable")
+
+    writer.fetch_batch = fail_batch
+    checkpoint = CheckpointStore(writer, "w")
+    config = make_config(mode="run", batch_size=10, max_batches=1)
+
+    with pytest.raises(SupabaseError):
+        run_worker(
+            config, tmdb=matched_tmdb(), writer=writer, checkpoint=checkpoint,
+            state=WorkerState(worker_name="w", cursor_id=0),
+        )
+
+    assert writer.states == []
+
+
+def test_load_pending_work_is_read_only():
+    writer = FakeWriter(batches=[[make_row()]], failures=[])
+    failures, batch, error = _load_pending_work(
+        writer, 0, ["tmdb_not_identified_no_api_key"], 1
+    )
+
+    assert failures == []
+    assert len(batch) == 1
+    assert error is None
+    assert not any(
+        call[0] in {"move_share", "mark_unmatched", "set_state", "record_failure", "clear_failure"}
+        for call in writer.calls
+    )

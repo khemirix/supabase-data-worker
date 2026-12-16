@@ -320,6 +320,40 @@ def _read_input_rows(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
+def _load_pending_work(
+    writer: DatabaseWriter,
+    cursor: int,
+    reasons: Sequence[str],
+    limit: int,
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[SupabaseError]]:
+    """Read the failure ledger and next eligible batch without writing.
+
+    A failure-ledger read error is returned to the caller instead of being
+    silently treated as an empty ledger. The batch read is allowed to raise:
+    an RPC error must fail the run, never look like an empty queue.
+    """
+    ledger_error: Optional[SupabaseError] = None
+    try:
+        failures = writer.list_failures(limit)
+    except SupabaseError as exc:
+        failures = []
+        ledger_error = exc
+    batch = writer.fetch_batch(cursor, limit, reasons)
+    return failures, batch, ledger_error
+
+
+def _idle_stats(cfg: Config, cursor: int, cache: TmdbCache) -> RunStats:
+    stats = RunStats(mode=cfg.mode)
+    stats.checkpoint_position = cursor
+    stats.cache = cache.stats()
+    stats.finish()
+    stats.next_execution_recommendation = (
+        "No eligible records after the checkpoint and no retryable failures; "
+        "no database changes were made. The next scheduled run will check again."
+    )
+    return stats
+
+
 def run_worker(
     cfg: Config,
     *,
@@ -352,19 +386,49 @@ def run_worker(
         },
     )
 
-    if not cfg.dry_run and checkpoint is not None:
-        checkpoint.save(cursor, "running", state.stats, stats.run_id)
+    if stop_flag["stop"]:
+        if not cfg.dry_run and checkpoint is not None:
+            checkpoint.save(cursor, "interrupted", stats.to_dict(), stats.run_id)
+        stats.checkpoint_position = cursor
+        stats.cache = tmdb.cache.stats()
+        stats.finish()
+        stats.next_execution_recommendation = (
+            "Interrupted before processing; the next run resumes from the saved checkpoint."
+        )
+        logger.info("run_summary", extra={"event": "run_summary", **stats.to_dict()})
+        return stats
+
+    failures: List[Dict[str, Any]] = []
+    first_batch: List[Dict[str, Any]] = []
+    ledger_error: Optional[SupabaseError] = None
+    if not cfg.dry_run and writer is not None:
+        # Read-only preflight. Do not persist a "running" state until we know
+        # there is a batch or a retryable failure to work on, so an idle run
+        # makes no database changes at all.
+        failures, first_batch, ledger_error = _load_pending_work(
+            writer, cursor, cfg.reasons, cfg.batch_size
+        )
+        if not failures and not first_batch:
+            if ledger_error is not None:
+                raise ledger_error
+            logger.info("idle_no_work", extra={"event": "idle_no_work", "cursor": cursor})
+            idle = _idle_stats(cfg, cursor, tmdb.cache)
+            logger.info("run_summary", extra={"event": "run_summary", **idle.to_dict()})
+            return idle
+        if ledger_error is not None:
+            logger.warning(
+                "failure_ledger_read_failed",
+                extra={
+                    "event": "failure_ledger_read_failed",
+                    "error": type(ledger_error).__name__,
+                    "transient": ledger_error.transient,
+                },
+            )
+        if checkpoint is not None:
+            checkpoint.save(cursor, "running", state.stats, stats.run_id)
 
     # Retry the failure ledger first, bounded to one batch.
     if not cfg.dry_run and writer is not None:
-        try:
-            failures = writer.list_failures(cfg.batch_size)
-        except SupabaseError as exc:
-            logger.warning(
-                "failure_ledger_read_failed",
-                extra={"event": "failure_ledger_read_failed", "error": type(exc).__name__, "transient": exc.transient},
-            )
-            failures = []
         for failure in failures:
             if stop_flag["stop"] or stats.records_processed >= cfg.max_records:
                 break
@@ -390,6 +454,8 @@ def run_worker(
                             extra={"event": "failure_ledger_clear_failed", "share_key": share_key, "error": type(exc).__name__},
                         )
 
+    pending_batch: Optional[List[Dict[str, Any]]] = first_batch if first_batch else None
+
     offset = 0
     batch_index = 0
 
@@ -400,6 +466,9 @@ def run_worker(
         if input_rows is not None:
             batch = list(input_rows[offset: offset + cfg.batch_size])
             offset += len(batch)
+        elif pending_batch is not None:
+            batch = pending_batch
+            pending_batch = None
         else:
             if writer is None:
                 raise RuntimeError("writer is required when no input file is provided")
@@ -648,6 +717,47 @@ def main() -> int:
             extra={"event": "worker_paused", "hint": "Dispatch mode=resume to continue."},
         )
         return 0
+
+    # Read-only idle gate. If there is no eligible row after the checkpoint
+    # and no retryable failure, exit successfully without touching any table.
+    # This also avoids requiring TMDB availability when there is no work.
+    if cfg.mode == "run" and cfg.input_file is None and writer is not None:
+        try:
+            pending_failures, pending_batch, ledger_error = _load_pending_work(
+                writer, state.cursor_id, cfg.reasons, 1
+            )
+        except SupabaseError as exc:
+            logger.error(
+                "preflight_failed",
+                extra={
+                    "event": "preflight_failed",
+                    "status": exc.status,
+                    "error": exc.message,
+                    "transient": exc.transient,
+                },
+            )
+            return 2
+
+        if not pending_failures and not pending_batch:
+            if ledger_error is not None:
+                logger.error(
+                    "preflight_failure_ledger_unavailable",
+                    extra={
+                        "event": "preflight_failure_ledger_unavailable",
+                        "status": ledger_error.status,
+                        "error": ledger_error.message,
+                        "transient": ledger_error.transient,
+                    },
+                )
+                return 2
+            logger.info(
+                "idle_no_work",
+                extra={"event": "idle_no_work", "cursor": state.cursor_id},
+            )
+            idle = _idle_stats(cfg, state.cursor_id, cache)
+            logger.info("run_summary", extra={"event": "run_summary", **idle.to_dict()})
+            _write_step_summary(idle, cfg)
+            return 0
 
     # TMDB auth/configuration check (cached when the seed contains it).
     try:

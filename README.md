@@ -19,6 +19,12 @@ stopped.
 - Records are never deleted outside a successful RPC move.
 - A failed record is isolated in a failure ledger; it cannot abort a batch.
 - The checkpoint cursor only moves forward and is saved after every batch.
+- A scheduled run with no eligible rows and no retryable failures is a
+  **read-only no-op**: it exits successfully, leaves the cursor unchanged, and
+  writes nothing to `worker_state`, `worker_failures`, `tmdb_cache`, or the
+  movie/share tables. New eligible rows are picked up on the next run.
+- Temporary Supabase or TMDB errors fail the run or enter the failure ledger;
+  they are never interpreted as an empty queue.
 - No secret is written to disk, committed, or logged. The worker redacts
   `api_key`, bearer tokens, and `sb_secret_*` values.
 - The additive migration does **not** modify existing tables, RLS, grants,
@@ -55,7 +61,7 @@ supabase-data-worker/
 │   ├── validators.py        # URL/record/match validation
 │   ├── logging_utils.py     # structured JSON logs + redaction
 │   └── config.py            # env config + secret masking
-├── tests/                   # 76 offline tests (no network)
+├── tests/                   # 81 offline tests (no network)
 ├── migrations/
 │   └── 001_worker_infrastructure.sql
 ├── scripts/
@@ -152,11 +158,17 @@ This is useful for reviewing match quality before the migration is applied.
 The workflow:
 
 - runs every 15 minutes (`*/15 * * * *`) and on manual dispatch;
+- is permanent: the worker never disables the schedule, and there is no
+  automatic shutdown path;
 - has a concurrency group so two runs cannot overlap;
 - runs the offline tests before the worker;
 - has a 30-minute job timeout;
 - writes a run summary to the GitHub step summary;
 - uses only free GitHub-hosted runners and the existing TMDB API access.
+
+After the initial dry run, leave the workflow enabled. Each scheduled run checks
+the database first; once the backlog is empty, it keeps checking for new
+eligible rows without modifying any table.
 
 ## Modes and inputs
 
@@ -184,6 +196,26 @@ Scheduled runs use the workflow env defaults (`100`, `10`, `1000`).
 - If a move succeeds but the checkpoint write fails, the next run re-reads the
   same id range; the RPC returns `already_moved`, so no duplicate is created.
 - `already_moved` and `not_found` are terminal successes, not failures.
+
+## Permanent schedule, discovery, and idle runs
+
+The worker is designed to run forever on the 15-minute schedule.
+
+- **New records are discovered automatically.** The cursor is a monotonic
+  `unmatched_shares.id`. The queue query is `id > cursor AND reason = any(...)`.
+  New eligible rows receive higher ids, so the first scheduled run after they
+  are inserted picks them up, even after the previous backlog reached zero.
+- **Idle means read-only.** If the preflight finds no eligible row after the
+  cursor and no retryable failure, the run exits `0` without calling
+  `worker_set_state`, `worker_mark_unmatched`, `worker_record_failure`,
+  `worker_clear_failure`, `tmdb_cache_put`, or any move RPC. The cursor stays
+  exactly where it was. No empty/placeholder movie or share rows are created.
+- **Temporary errors are not an empty queue.** A failed `worker_fetch_batch`
+  fails the run; a failed failure-ledger read also fails the run when there is
+  no batch to process. Per-record TMDB errors go to `worker_failures` and are
+  retried. Neither path is reported as "zero eligible records".
+- **No automatic shutdown.** The worker has no code that disables the workflow.
+  Only a manual `gh workflow disable` (or the GitHub UI) stops the schedule.
 
 ## Matching rules
 
@@ -222,10 +254,12 @@ Remaining workload is computed from the database, not historical counters.
 pytest -q
 ```
 
-76 offline tests cover cleaning, URL validation, movie/TV matching,
+81 offline tests cover cleaning, URL validation, movie/TV matching,
 weak-match rejection, duplicates, checkpoint recovery, partial batch failure,
-retries/backoff, RPC parameter construction, idempotency, and secret redaction.
-No test touches the network or production data.
+retries/backoff, RPC parameter construction, idempotency, secret redaction,
+read-only idle runs, new-record discovery after an idle run, and transient
+errors not being mistaken for an empty queue. No test touches the network or
+production data.
 
 ## Troubleshooting
 
