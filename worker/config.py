@@ -155,6 +155,7 @@ class Config:
     max_records: int = 1000
     mode: str = "run"
     scope: str = DEFAULT_SCOPE
+    confirm_all_run: bool = False
     reasons: tuple[str, ...] = DEFAULT_REASONS
     request_timeout: float = 20.0
     max_retries: int = 4
@@ -193,6 +194,24 @@ class Config:
             raise ValueError(f"mode must be one of {VALID_MODES}, got {self.mode!r}")
         if self.scope not in VALID_SCOPES:
             raise ValueError(f"scope must be one of {VALID_SCOPES}, got {self.scope!r}")
+        if self.all_scope and self.mode in {"pause", "resume"}:
+            # Every all-scope execution has its own checkpoint namespace, so
+            # there is no shared state for pause/resume to act on across runs.
+            raise ValueError(
+                "mode=pause and mode=resume are not supported with scope=all: "
+                "each all-scope execution uses a unique checkpoint namespace, "
+                "so it cannot be paused or resumed across separate dispatches. "
+                "Use scope=eligible for pause/resume, or dispatch a new "
+                "scope=all execution (which starts a fresh full scan)."
+            )
+        if self.all_scope and self.mode == "run" and not self.confirm_all_run:
+            # Defense in depth: the Actions workflow also checks this before
+            # starting the worker. Keep the code check so a direct/local run
+            # cannot accidentally write with scope=all.
+            raise ValueError(
+                "scope=all with mode=run requires CONFIRM_ALL_RUN=true; "
+                "run mode=dry_run first, then explicitly confirm the real run"
+            )
         if not self.supabase_url.startswith(("https://", "http://")):
             raise ValueError("SUPABASE_URL must start with https:// or http://")
         if not self.supabase_key:
@@ -219,6 +238,7 @@ class Config:
             "max_records": self.max_records,
             "mode": self.mode,
             "scope": self.scope,
+            "confirm_all_run": self.confirm_all_run,
             "reasons": list(self.reasons),
             "request_timeout": self.request_timeout,
             "max_retries": self.max_retries,
@@ -260,6 +280,7 @@ class Config:
             max_records=_env_int(env, "MAX_RECORDS", 1000, 1, 100000),
             mode=mode,
             scope=scope,
+            confirm_all_run=_env_bool(env, "CONFIRM_ALL_RUN", False),
             reasons=(WILDCARD_REASON,) if scope == "all" else _env_reasons(env),
             request_timeout=_env_float(env, "REQUEST_TIMEOUT", 20.0, 1.0, 120.0),
             max_retries=_env_int(env, "MAX_RETRIES", 4, 0, 10),

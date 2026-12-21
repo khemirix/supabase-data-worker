@@ -3,9 +3,9 @@
 Modes (MODE env var or workflow input):
   run      - process and write (default)
   dry_run  - match only, no writes
-  pause    - set the persisted status to paused
-  resume   - clear paused status and run
-  status   - print checkpoint + remaining workload, no writes
+  pause    - set the persisted status to paused (scope=eligible only)
+  resume   - clear paused status and run (scope=eligible only)
+  status   - print checkpoint + remaining workload, no writes (both scopes)
 
 Scopes (SCOPE env var or workflow input):
   eligible - original scheduled-worker behavior; shared checkpoint and ledger
@@ -13,6 +13,9 @@ Scopes (SCOPE env var or workflow input):
              checkpoint namespace, with no shared failure-ledger access
 
 Safety:
+  * scope=all with mode=run requires CONFIRM_ALL_RUN=true; dry runs do not.
+  * pause/resume are rejected for scope=all: each execution's checkpoint is
+    unique, so a new dispatch always starts a fresh full scan from id=0.
   * Only configured reasons are touched (default tmdb_not_identified_no_api_key).
   * Every move goes through the existing atomic, idempotent RPC.
   * A failed record is recorded in the failure ledger and never blocks the batch.
@@ -425,9 +428,7 @@ def run_worker(
         stats.checkpoint_position = cursor
         stats.cache = tmdb.cache.stats()
         stats.finish()
-        stats.next_execution_recommendation = (
-            "Interrupted before processing; the next run resumes from the saved checkpoint."
-        )
+        stats.next_execution_recommendation = _interrupted_recommendation(cfg, before_processing=True)
         logger.info("run_summary", extra={"event": "run_summary", **stats.to_dict()})
         return stats
 
@@ -598,11 +599,30 @@ def run_worker(
     return stats
 
 
+def _interrupted_recommendation(cfg: Config, *, before_processing: bool = False) -> str:
+    """Interruption messaging that never promises an all-scope resume."""
+    if cfg.all_scope:
+        if before_processing:
+            return (
+                "Interrupted before processing; scope=all checkpoints are not resumable "
+                "across dispatches, so a new execution starts a fresh full scan from id=0."
+            )
+        return (
+            "Interrupted: scope=all checkpoints are not resumable across dispatches; "
+            "a new execution starts a fresh full scan from id=0."
+        )
+    if before_processing:
+        return "Interrupted before processing; the next run resumes from the saved checkpoint."
+    return "Interrupted: this execution resumes from its own saved checkpoint."
+
+
 def _recommendation(cfg: Config, stats: RunStats, remaining: Optional[int], stopped: bool) -> str:
     if cfg.dry_run:
+        if cfg.all_scope:
+            return "Dry run only: review the sample, then dispatch a real run with confirm_all_run=true."
         return "Dry run only: review the sample, then approve the first real run."
     if stopped:
-        return "Interrupted: this execution resumes from its own saved checkpoint."
+        return _interrupted_recommendation(cfg)
     if cfg.all_scope:
         if remaining == 0:
             return "All currently present unmatched records were scanned; no rows remain in the wildcard view."

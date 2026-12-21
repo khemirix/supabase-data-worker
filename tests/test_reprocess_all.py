@@ -9,11 +9,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 
 from conftest import FakeTMDB, FakeWriter, make_config, make_row
 
 from worker.cache import TmdbCache
-from worker.checkpoint import CheckpointStore, WorkerState, state_for_execution
+from worker.checkpoint import CheckpointStore, RunStats, WorkerState, state_for_execution
 from worker.cleaner import prepare_title
 from worker.config import (
     Config,
@@ -24,10 +25,23 @@ from worker.config import (
     reason_matches,
     wildcard_reasons,
 )
-from worker.main import _load_pending_work, _write_step_summary, run_worker
+from worker.main import (
+    _interrupted_recommendation,
+    _load_pending_work,
+    _recommendation,
+    _write_step_summary,
+    run_worker,
+)
 from worker.tmdb_matcher import TMDBClient, TMDBError, pick_best_match
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_workflow(name: str):
+    path = ROOT / ".github" / "workflows" / name
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    # PyYAML 1.1 parses the bare `on:` key as boolean True.
+    return doc, doc.get("on", doc.get(True))
 
 
 def base_env(**overrides):
@@ -245,7 +259,10 @@ def test_every_all_scope_execution_starts_from_cursor_zero():
 def test_batches_within_execution_share_its_checkpoint():
     rows = [[matrix_row(1, "a1"), matrix_row(2, "a2")], [matrix_row(3, "a3"), matrix_row(4, "a4")]]
     writer = FakeWriter(batches=rows)
-    cfg = make_config(scope="all", mode="run", batch_size=2, max_batches=5, max_records=100)
+    cfg = make_config(
+        scope="all", mode="run", confirm_all_run=True,
+        batch_size=2, max_batches=5, max_records=100,
+    )
     checkpoint = CheckpointStore(writer, cfg.worker_name)
 
     stats = run_worker(
@@ -279,7 +296,7 @@ def test_all_scope_never_touches_the_shared_failure_ledger():
     row = matrix_row(5, "ledger1")
     failure = {"share_key": "ledger1", "payload": row, "attempts": 1}
     writer = FakeWriter(batches=[[row]], failures=[failure])
-    cfg = make_config(scope="all", mode="run", batch_size=10, max_batches=1)
+    cfg = make_config(scope="all", mode="run", confirm_all_run=True, batch_size=10, max_batches=1)
 
     stats = run_worker(
         cfg,
@@ -301,7 +318,7 @@ def test_all_scope_never_touches_the_shared_failure_ledger():
 
 def test_all_scope_does_not_record_tmdb_failures_in_the_ledger():
     writer = FakeWriter(batches=[[matrix_row(6, "failed1")]])
-    cfg = make_config(scope="all", mode="run", batch_size=10, max_batches=1)
+    cfg = make_config(scope="all", mode="run", confirm_all_run=True, batch_size=10, max_batches=1)
 
     stats = run_worker(
         cfg,
@@ -450,8 +467,6 @@ def test_all_scope_summary_shows_worker_and_scope(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
     cfg = make_config(scope="all", mode="dry_run", worker_name=f"{EXECUTION_WORKER_PREFIX}_42_1")
 
-    from worker.checkpoint import RunStats
-
     stats = RunStats(mode="dry_run")
     stats.records_discovered = 3
     stats.records_processed = 3
@@ -485,3 +500,152 @@ def test_load_pending_work_can_skip_the_ledger():
     assert batch and batch[0]["share_key"] == "a1"
     assert error is None
     assert not any(call[0] == "list_failures" for call in writer.calls)
+
+
+# Pause/resume is explicit for scope=all ----------------------------------------
+
+
+def test_all_scope_rejects_pause_and_resume_with_a_clear_config_error():
+    for mode in ("pause", "resume"):
+        cfg = Config.from_env(base_env(SCOPE="all", MODE=mode))
+        with pytest.raises(ValueError, match="not supported with scope=all"):
+            cfg.validate()
+
+
+def test_eligible_pause_and_resume_remain_fully_available():
+    for mode in ("pause", "resume"):
+        cfg = Config.from_env(base_env(SCOPE="eligible", MODE=mode))
+        cfg.validate()
+        assert cfg.mode == mode
+        assert cfg.use_failure_ledger is True
+        assert cfg.worker_name == NORMAL_WORKER_NAME
+
+
+def test_status_is_available_for_both_scopes():
+    for scope in ("eligible", "all"):
+        cfg = Config.from_env(base_env(SCOPE=scope, MODE="status"))
+        cfg.validate()
+        assert cfg.mode == "status"
+
+
+def test_all_scope_recommendations_never_claim_a_resume():
+    cfg = make_config(scope="all", mode="run", confirm_all_run=True)
+    texts = (
+        _interrupted_recommendation(cfg, before_processing=True),
+        _interrupted_recommendation(cfg),
+        _recommendation(cfg, RunStats(mode="run"), None, True),
+    )
+    for text in texts:
+        assert "resume" not in text.lower()
+        assert "fresh full scan" in text
+        assert "id=0" in text
+
+
+def test_eligible_interruption_recommendations_are_unchanged():
+    cfg = make_config(scope="eligible", mode="run")
+    assert "resumes from the saved checkpoint" in _interrupted_recommendation(
+        cfg, before_processing=True
+    )
+    assert "resumes from its own saved checkpoint" in _interrupted_recommendation(cfg)
+
+
+def test_all_scope_dry_run_recommendation_mentions_confirmation():
+    cfg = make_config(scope="all", mode="dry_run")
+    assert "confirm_all_run=true" in _recommendation(cfg, RunStats(mode="dry_run"), None, False)
+
+
+# Explicit confirmation before a real all-scope run -----------------------------
+
+
+def test_all_scope_run_without_confirmation_is_rejected():
+    cfg = Config.from_env(base_env(SCOPE="all", MODE="run"))
+    assert cfg.confirm_all_run is False
+    with pytest.raises(ValueError, match="CONFIRM_ALL_RUN=true"):
+        cfg.validate()
+
+
+def test_all_scope_run_with_confirmation_is_allowed():
+    cfg = Config.from_env(base_env(SCOPE="all", MODE="run", CONFIRM_ALL_RUN="true"))
+    assert cfg.confirm_all_run is True
+    cfg.validate()
+    assert cfg.public_dict()["confirm_all_run"] is True
+
+
+def test_all_scope_dry_run_does_not_require_confirmation():
+    cfg = Config.from_env(base_env(SCOPE="all", MODE="dry_run"))
+    cfg.validate()
+    assert cfg.confirm_all_run is False
+    assert cfg.dry_run is True
+
+
+def test_eligible_mode_is_unaffected_by_confirmation():
+    for flag in (None, "false", "true"):
+        env = base_env(SCOPE="eligible", MODE="run")
+        if flag is not None:
+            env["CONFIRM_ALL_RUN"] = flag
+        cfg = Config.from_env(env)
+        cfg.validate()
+        assert cfg.use_failure_ledger is True
+        assert cfg.worker_name == NORMAL_WORKER_NAME
+
+
+def test_worker_workflow_checks_confirmation_before_starting_the_worker():
+    doc, triggers = load_workflow("worker.yml")
+    inputs = triggers["workflow_dispatch"]["inputs"]
+    assert inputs["confirm_all_run"]["type"] == "boolean"
+    assert inputs["confirm_all_run"]["default"] is False
+    assert "authorize database writes" in inputs["confirm_all_run"]["description"]
+
+    job_env = doc["jobs"]["worker"]["env"]
+    assert "confirm_all_run" in str(job_env["CONFIRM_ALL_RUN"])
+
+    steps = doc["jobs"]["worker"]["steps"]
+    names = [step.get("name") for step in steps]
+    assert "Verify all-scope authorization" in names
+    assert names.index("Verify all-scope authorization") < names.index("Run worker")
+    script = steps[names.index("Verify all-scope authorization")]["run"]
+    assert 'if [ "$SCOPE" = "all" ] && [ "$MODE" = "run" ]' in script
+    assert 'if [ "$CONFIRM_ALL_RUN" != "true" ]' in script
+    assert "exit 1" in script
+
+
+def test_scheduled_runs_cannot_enter_all_scope():
+    doc, triggers = load_workflow("worker.yml")
+    assert triggers["schedule"][0]["cron"] == "7,22,37,52 * * * *"
+    scope_expr = str(doc["jobs"]["worker"]["env"]["SCOPE"])
+    assert "github.event_name == 'schedule'" in scope_expr
+    assert "'eligible'" in scope_expr
+    assert "github.event.inputs.scope" in scope_expr
+    # A schedule event has no workflow_dispatch inputs, so the forced branch is
+    # the only way its scope can be resolved, and confirmation stays irrelevant.
+    scheduled_cfg = Config.from_env(
+        base_env(SCOPE="eligible", MODE="run", CONFIRM_ALL_RUN="false")
+    )
+    scheduled_cfg.validate()
+
+
+# Safe offline CI workflow ------------------------------------------------------
+
+
+def test_ci_workflow_is_offline_and_never_starts_the_worker():
+    doc, triggers = load_workflow("tests.yml")
+    assert "pull_request" in triggers
+    assert set(triggers["push"]["branches"]) == {"main", "feature/reprocess-all-unmatched"}
+    assert doc["permissions"]["contents"] == "read"
+
+    steps = doc["jobs"]["tests"]["steps"]
+    scripts = "\n".join(str(step.get("run", "")) for step in steps)
+    for command in (
+        "python -m pytest -q",
+        "python scripts/validate_workflow.py",
+        "python -m compileall -q worker scripts",
+    ):
+        assert command in scripts, command
+    assert "python -m worker.main" not in scripts
+    assert "SUPABASE" not in scripts
+    assert "TMDB" not in scripts
+    assert "secrets." not in str(doc)
+
+    serialized = str(doc)
+    assert "setup-python@v5" in serialized
+    assert 'python-version' in serialized and "3.12" in serialized

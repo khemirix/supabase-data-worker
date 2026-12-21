@@ -10,8 +10,12 @@ on:
           - eligible
           - all
         default: eligible
+      confirm_all_run:
+        description: "Explicitly authorize database writes during an all-scope run."
+        type: boolean
+        default: false
       mode:
-        description: "run | dry_run | pause | resume | status"
+        description: "run | dry_run | pause | resume | status (pause/resume: eligible only)"
         type: choice
         options:
           - run
@@ -60,6 +64,7 @@ jobs:
       # Scheduled runs are ALWAYS eligible. Only a manual dispatch can choose "all".
       SCOPE: ${{ github.event_name == 'schedule' && 'eligible' || (github.event.inputs.scope || 'eligible') }}
       MODE: ${{ github.event.inputs.mode || 'run' }}
+      CONFIRM_ALL_RUN: ${{ github.event.inputs.confirm_all_run || 'false' }}
       BATCH_SIZE: ${{ github.event.inputs.batch_size || '100' }}
       MAX_BATCHES: ${{ github.event.inputs.max_batches || '10' }}
       MAX_RECORDS: ${{ github.event.inputs.max_records || '1000' }}
@@ -83,6 +88,18 @@ jobs:
 
       - name: Offline tests
         run: pytest -q
+
+      - name: Verify all-scope authorization
+        run: |
+          if [ "$SCOPE" = "all" ] && [ "$MODE" = "run" ]; then
+            if [ "$CONFIRM_ALL_RUN" != "true" ]; then
+              echo "::error::scope=all with mode=run requires confirm_all_run=true. Run mode=dry_run first, then dispatch again with confirmation."
+              exit 1
+            fi
+            echo "All-scope database writes explicitly authorized."
+          else
+            echo "No all-scope confirmation required (scope=$SCOPE, mode=$MODE)."
+          fi
 
       - name: Run worker
         run: python -m worker.main
