@@ -27,8 +27,19 @@ stopped.
   they are never interpreted as an empty queue.
 - No secret is written to disk, committed, or logged. The worker redacts
   `api_key`, bearer tokens, and `sb_secret_*` values.
-- The additive migration does **not** modify existing tables, RLS, grants,
-  triggers, or RPCs.
+- The additive migrations do **not** modify existing tables, RLS, grants,
+  triggers, or existing RPCs. `002` only replaces the two read RPCs needed for
+  wildcard reason filtering.
+- `scope=all` uses a per-execution checkpoint namespace and never reads, clears,
+  or writes the shared `worker_failures` ledger used by the scheduled worker.
+- Every new `scope=all` execution is a fresh full scan starting at `id=0`; it
+  never inherits a previous execution's completed cursor.
+- A real all-scope run (`scope=all` + `mode=run`) requires explicit
+  `confirm_all_run=true`. Dry runs never need it, and scheduled runs are always
+  `eligible`, so the schedule never needs confirmation.
+- `pause` and `resume` are rejected for `scope=all`: its per-execution
+  checkpoint cannot be resumed by a later dispatch. `status` remains available
+  for both scopes. `pause`/`resume` are unchanged for `scope=eligible`.
 
 ## Why RPC-only access
 
@@ -61,14 +72,17 @@ supabase-data-worker/
 │   ├── validators.py        # URL/record/match validation
 │   ├── logging_utils.py     # structured JSON logs + redaction
 │   └── config.py            # env config + secret masking
-├── tests/                   # 81 offline tests (no network)
+├── tests/                   # 100 offline tests (no network)
 ├── migrations/
-│   └── 001_worker_infrastructure.sql
+│   ├── 001_worker_infrastructure.sql
+│   └── 002_worker_reprocess_all.sql   # wildcard reason support for scope=all
 ├── scripts/
 │   └── export_cache_seed.py
 ├── seed/
 │   └── tmdb_cache.jsonl.gz  # 4,630 public TMDB payloads from the old cache
-├── .github/workflows/worker.yml
+├── .github/workflows/
+│   ├── worker.yml             # scheduled + manual worker runs (writes)
+│   └── tests.yml              # PR/push offline checks only (no writes)
 ├── requirements.txt
 ├── requirements-dev.txt
 └── .env.example
@@ -103,6 +117,42 @@ Security:
 
 Why a table is required: GitHub Actions runners are ephemeral. A checkpoint in
 the runner filesystem or an artifact would be lost between scheduled runs.
+
+### 002_worker_reprocess_all.sql (apply before using `scope=all`)
+
+This migration is **optional for the normal scheduled worker** and **required
+for the `scope=all` option**. Apply it in the Supabase SQL editor or with the
+CLI after `001`:
+
+```bash
+supabase db execute --file migrations/002_worker_reprocess_all.sql
+```
+
+It only `CREATE OR REPLACE`s two existing read RPCs with their exact signatures,
+`SECURITY DEFINER`, and `search_path` protections:
+
+| Function | Change |
+|---|---|
+| `worker_fetch_batch(bigint, integer, text[])` | When `p_reasons` contains `'*'`, returns every row regardless of `reason`, including `reason IS NULL`. Ordering and `id > p_after_id` pagination are unchanged. |
+| `worker_counts(text[])` | The `eligible` count uses the same wildcard predicate. `total_unmatched`, `by_reason`, and `max_id` are unchanged. |
+
+The effective predicate is:
+
+```sql
+'*' = ANY(COALESCE(p_reasons, ARRAY[]::text[]))
+OR reason = ANY(COALESCE(p_reasons, ARRAY[]::text[]))
+```
+
+No table, policy, grant, trigger, row, or other RPC is altered. Existing
+grants/revokes (`service_role` only) are restated unchanged. Normal reason
+filtering is identical to `001` when `'*'` is absent.
+
+Verify after applying:
+
+```sql
+select worker_fetch_batch(0, 5, array['*']) as wildcard_batch;
+select worker_counts(array['*']) as wildcard_counts;
+```
 
 Rollback (only if needed): drop the functions and the three new tables. No
 existing data is affected.
@@ -151,7 +201,8 @@ This is useful for reviewing match quality before the migration is applied.
    - `SUPABASE_SECRET_KEY` — server-side secret key (`sb_secret_...`)
    - `TMDB_API_KEY` — TMDB v3 API key (a v4 read token is also accepted)
 3. Do not add a `.env` file to the repository.
-4. Apply the migration once (section above).
+4. Apply `001_worker_infrastructure.sql` once (section above). Apply
+   `002_worker_reprocess_all.sql` too if you want the `scope=all` option.
 5. Run the workflow manually with `mode=dry_run` first. Review the job summary.
 6. Only then run with `mode=run`.
 
@@ -165,8 +216,17 @@ The workflow:
 - has a concurrency group so two runs cannot overlap;
 - runs the offline tests before the worker;
 - has a 30-minute job timeout;
+- verifies `confirm_all_run=true` before starting the worker on a manual
+  `scope=all` + `mode=run` dispatch, failing the job otherwise;
 - writes a run summary to the GitHub step summary;
 - uses only free GitHub-hosted runners and the existing TMDB API access.
+
+A separate `.github/workflows/tests.yml` runs on every pull request and on
+pushes to `main` and `feature/reprocess-all-unmatched`. It installs
+dependencies, runs `python -m pytest -q`, `python scripts/validate_workflow.py`
+and `python -m compileall -q worker scripts`, and never starts the worker, reads
+secrets, or touches production data. CI status is reported by GitHub; a local
+test pass does not imply GitHub has confirmed the workflow.
 
 After the initial dry run, leave the workflow enabled. Each scheduled run checks
 the database first; once the backlog is empty, it keeps checking for new
@@ -178,17 +238,89 @@ eligible rows without modifying any table.
 |---|---|
 | `run` | process and write; blocked while status is `paused` |
 | `dry_run` | match only, no writes |
-| `pause` | set persisted status to `paused` |
-| `resume` | clear `paused` and run |
-| `status` | print checkpoint and remaining workload; no writes |
+| `pause` | set persisted status to `paused` (`scope=eligible` only) |
+| `resume` | clear `paused` and run (`scope=eligible` only) |
+| `status` | print checkpoint and remaining workload; no writes (both scopes) |
 
-Manual dispatch inputs: `batch_size` (1–500), `max_batches`, `max_records`.
-Scheduled runs use the workflow env defaults (`100`, `10`, `1000`).
+| Scope | Behavior |
+|---|---|
+| `eligible` (default) | Original scheduled-worker behavior: shared checkpoint `unmatched_enrichment`, normal reason filter, shared failure ledger. |
+| `all` | Reprocess every record currently in `unmatched_shares`, regardless of `reason` (including NULL). Uses a fresh, execution-specific checkpoint and no failure ledger. |
+
+Manual dispatch inputs: `scope` (`eligible` or `all`), `mode`,
+`confirm_all_run` (boolean, default `false`), `batch_size` (1–500),
+`max_batches`, `max_records`. Scheduled runs use the workflow env defaults
+(`scope=eligible`, `batch_size=100`, `max_batches=10`, `max_records=1000`). The
+scheduled cron is forced to `scope=eligible` and can never select `scope=all`
+or require manual confirmation.
+
+`confirm_all_run` is only checked when `scope=all` **and** `mode=run`; a
+workflow step fails before the worker starts if it is not `true`. The worker
+code repeats the check at startup for direct/local runs. `scope=all` with
+`mode=dry_run` needs no confirmation.
+
+## Reprocessing all unmatched records (`scope=all`)
+
+**GitHub → Actions → Supabase data worker → Run workflow**
+
+1. Apply `migrations/002_worker_reprocess_all.sql` once in Supabase first.
+2. Start with a dry run:
+   - **Scope:** `all`
+   - **Mode:** `dry_run`
+   - Set **Batch size**, **Maximum batches**, **Maximum records** as needed.
+   - Click **Run workflow**, then review the job summary. A dry run reads rows,
+     runs the normal title preparation and TMDB matching, and reports records
+     scanned, matched, left unmatched, and an error sample. It performs **no**
+     database writes: no moves, no reason updates, no checkpoint, no cache, no
+     failure-ledger change.
+3. When the sample looks right, run the real execution using the same inputs but
+   **Mode:** `run` and tick **Confirm all run** (`confirm_all_run=true`). Without
+   that checkbox the job fails before the worker starts. Matched records move
+   through the existing atomic RPC; unmatched records stay in
+   `unmatched_shares`.
+
+### Fresh scan on every execution
+
+Every new `scope=all` execution gets its own checkpoint namespace:
+
+```
+unmatched_reprocess_all_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}
+```
+
+- The first batch of every execution starts at `id=0`, regardless of what a
+  previous execution completed. There is no single shared full-scan cursor.
+- Batches **within** one execution use that same checkpoint, so pagination
+  (`id > cursor`) continues correctly.
+- The execution-specific worker name and scope are printed in the Actions job
+  summary.
+- The normal scheduled worker keeps its original name `unmatched_enrichment`
+  and checkpoint, and keeps its original failure-ledger retry behavior.
+- Batch size and maximum batches/records still bound each execution. To cover a
+  larger backlog, raise the limits or dispatch another `scope=all` execution —
+  each one starts a fresh full scan by design.
+- Because the namespace is unique per dispatch, **pause and resume do not apply
+  to `scope=all`**. Selecting `mode=pause` or `mode=resume` with `scope=all`
+  fails with a configuration error before any work begins. `mode=status` is
+  still allowed and reports that execution's namespace (id=0 until a real run
+  writes a cursor). There is deliberately no shared all-scope checkpoint to
+  pause or resume. The normal `scope=eligible` worker keeps its original
+  pause/resume behavior.
+
+### Failure-ledger isolation
+
+The shared `worker_failures` table belongs to the normal worker. `scope=all`
+never reads, clears, or writes it; it scans the current contents of
+`unmatched_shares` directly. Per-record errors are still reported in the run
+summary (redacted), but they do not create or modify ledger entries. Existing
+failure records are left exactly as they were.
 
 ## Checkpoint and failure handling
 
 - Cursor = highest `unmatched_shares.id` whose batch was committed. It is
-  persisted after every batch and never decreases.
+  persisted after every batch and never decreases **within an execution**.
+- For `scope=all`, the cursor lives under the execution-specific worker name
+  above and always starts at `0`; the scheduled `eligible` worker keeps its
+  original shared checkpoint unchanged.
 - If a run stops mid-batch, the cursor points at the last processed row; the
   next run continues from there.
 - A transient failure (429/5xx/timeout/connection reset) is recorded in
@@ -256,12 +388,15 @@ Remaining workload is computed from the database, not historical counters.
 pytest -q
 ```
 
-81 offline tests cover cleaning, URL validation, movie/TV matching,
+113 offline tests cover cleaning, URL validation, movie/TV matching,
 weak-match rejection, duplicates, checkpoint recovery, partial batch failure,
 retries/backoff, RPC parameter construction, idempotency, secret redaction,
-read-only idle runs, new-record discovery after an idle run, and transient
-errors not being mistaken for an empty queue. No test touches the network or
-production data.
+read-only idle runs, new-record discovery after an idle run, transient errors
+not being mistaken for an empty queue, and the full `scope=all` contract
+(default/wildcard scope, NULL-reason filtering, per-execution checkpoints,
+fresh `id=0` starts, ledger isolation, no-write dry runs, unchanged year-based
+TMDB matching, pause/resume rejection, explicit-run confirmation, and the two
+workflow files). No test touches the network or production data.
 
 ## Troubleshooting
 
@@ -270,7 +405,16 @@ production data.
 - `Could not find the function public.worker_get_state` — apply
   `migrations/001_worker_infrastructure.sql`.
 - `TMDB request failed with status 401` — check `TMDB_API_KEY`.
-- Worker exits immediately with `worker_paused` — dispatch `mode=resume`.
+- Worker exits immediately with `worker_paused` — dispatch `mode=resume`
+  (`scope=eligible`; `scope=all` cannot be paused or resumed).
+- `config_invalid` mentioning `mode=pause and mode=resume are not supported
+  with scope=all` — expected; use `scope=eligible` for pause/resume or dispatch
+  a new `scope=all` execution.
+- `config_invalid` mentioning `CONFIRM_ALL_RUN=true` — a real all-scope run
+  needs the `confirm_all_run` checkbox; use `mode=dry_run` to review first.
+- Job fails at `Verify all-scope authorization` — `scope=all` + `mode=run`
+  without `confirm_all_run=true`; no worker processing or database write has
+  occurred.
 
 ## Security notes
 

@@ -24,8 +24,28 @@ def main() -> int:
     assert triggers["schedule"][0]["cron"] == "7,22,37,52 * * * *", "unexpected cron"
 
     inputs = triggers["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"mode", "batch_size", "max_batches", "max_records"}, inputs
+    assert set(inputs) == {
+        "scope",
+        "mode",
+        "confirm_all_run",
+        "batch_size",
+        "max_batches",
+        "max_records",
+    }, inputs
+    assert inputs["scope"]["default"] == "eligible"
+    assert set(inputs["scope"]["options"]) == {"eligible", "all"}
     assert inputs["mode"]["default"] == "run"
+    assert inputs["confirm_all_run"]["type"] == "boolean"
+    assert inputs["confirm_all_run"]["default"] is False
+    assert "authorize database writes" in inputs["confirm_all_run"]["description"]
+
+    env = doc["jobs"]["worker"]["env"]
+    assert "SCOPE" in env, "missing SCOPE env"
+    assert "schedule" in str(env["SCOPE"]) and "eligible" in str(env["SCOPE"]), (
+        "the schedule must be forced to the eligible scope"
+    )
+    assert "CONFIRM_ALL_RUN" in env, "missing CONFIRM_ALL_RUN env"
+    assert "confirm_all_run" in str(env["CONFIRM_ALL_RUN"]), "confirmation must be wired to the input"
 
     assert doc["concurrency"]["group"] == "supabase-data-worker"
     assert doc["concurrency"]["cancel-in-progress"] is False
@@ -46,8 +66,22 @@ def main() -> int:
         assert secret_ref in env[name], f"{name} must come from {secret_ref}"
 
     step_names = [step.get("name") for step in job["steps"]]
-    for required in ("Checkout", "Set up Python", "Offline tests", "Run worker"):
+    for required in (
+        "Checkout",
+        "Set up Python",
+        "Offline tests",
+        "Verify all-scope authorization",
+        "Run worker",
+    ):
         assert required in step_names, f"missing step: {required}"
+
+    verify_index = step_names.index("Verify all-scope authorization")
+    assert verify_index < step_names.index("Run worker"), (
+        "authorization must be checked before the worker starts"
+    )
+    verify_script = job["steps"][verify_index]["run"]
+    for required in ("SCOPE", "all", "MODE", "run", "CONFIRM_ALL_RUN", "exit 1"):
+        assert required in verify_script, f"authorization step misses {required}"
 
     print(
         json.dumps(
