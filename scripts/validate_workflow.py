@@ -24,8 +24,16 @@ def main() -> int:
     assert triggers["schedule"][0]["cron"] == "7,22,37,52 * * * *", "unexpected cron"
 
     inputs = triggers["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"mode", "batch_size", "max_batches", "max_records"}, inputs
+    assert set(inputs) == {"scope", "mode", "batch_size", "max_batches", "max_records"}, inputs
+    assert inputs["scope"]["default"] == "eligible"
+    assert set(inputs["scope"]["options"]) == {"eligible", "all"}
     assert inputs["mode"]["default"] == "run"
+
+    env = doc["jobs"]["worker"]["env"]
+    assert "SCOPE" in env, "missing SCOPE env"
+    assert "schedule" in str(env["SCOPE"]) and "eligible" in str(env["SCOPE"]), (
+        "the schedule must be forced to the eligible scope"
+    )
 
     assert doc["concurrency"]["group"] == "supabase-data-worker"
     assert doc["concurrency"]["cancel-in-progress"] is False

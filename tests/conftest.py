@@ -124,6 +124,7 @@ class FakeWriter:
         self.failures_recorded: List[Dict[str, Any]] = []
         self.failures_cleared: List[str] = []
         self.states: List[Dict[str, Any]] = []
+        self.set_state_calls: List[tuple] = []
         self.state = {
             "worker_name": "unmatched_enrichment",
             "cursor_id": 0,
@@ -165,6 +166,7 @@ class FakeWriter:
 
     def set_state(self, worker_name: str, cursor_id: int, status: str, stats: Any, run_id: Any) -> Dict[str, Any]:
         self.calls.append(("set_state", cursor_id, status))
+        self.set_state_calls.append((worker_name, cursor_id, status))
         self.state = {
             "worker_name": worker_name,
             "cursor_id": max(int(self.state.get("cursor_id") or 0), int(cursor_id)),
@@ -187,6 +189,7 @@ class FakeWriter:
         self.failures_cleared.append(share_key)
 
     def list_failures(self, limit: int) -> List[Dict[str, Any]]:
+        self.calls.append(("list_failures", limit))
         return list(self.failures)
 
     # cache

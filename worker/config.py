@@ -32,6 +32,46 @@ DEFAULT_REASONS = ("tmdb_not_identified_no_api_key",)
 
 VALID_MODES = ("run", "dry_run", "pause", "resume", "status")
 
+# Processing scope. "eligible" is the original scheduled-worker behavior.
+# "all" scans every row currently in unmatched_shares regardless of reason.
+VALID_SCOPES = ("eligible", "all")
+DEFAULT_SCOPE = "eligible"
+NORMAL_WORKER_NAME = "unmatched_enrichment"
+WILDCARD_REASON = "*"
+EXECUTION_WORKER_PREFIX = "unmatched_reprocess_all"
+
+
+def wildcard_reasons(reasons: Optional[Sequence[str]]) -> bool:
+    """True when the reason filter asks for every row (migration 002)."""
+    return WILDCARD_REASON in tuple(reasons or ())
+
+
+def reason_matches(reason: Optional[str], reasons: Optional[Sequence[str]]) -> bool:
+    """Python mirror of the migration 002 SQL reason predicate.
+
+    The wildcard branch is evaluated first, so rows whose reason is NULL are
+    included during an all-scope scan just like every other row.
+    """
+    return wildcard_reasons(reasons) or reason in tuple(reasons or ())
+
+
+def execution_worker_name(scope: str, env: Mapping[str, str]) -> str:
+    """Return the checkpoint namespace for this execution.
+
+    Normal/eligible executions keep the original shared worker name and
+    checkpoint. Every all-scope execution gets its own namespace derived from
+    the GitHub Actions run id and attempt, so it always starts at id=0 and
+    never inherits a previous full-scan cursor.
+    """
+    normalized = (scope or DEFAULT_SCOPE).strip().lower()
+    if normalized != "all":
+        name = (env.get("WORKER_NAME") or NORMAL_WORKER_NAME).strip()
+        return name or NORMAL_WORKER_NAME
+    run_id = (env.get("GITHUB_RUN_ID") or "local").strip() or "local"
+    attempt = (env.get("GITHUB_RUN_ATTEMPT") or "1").strip() or "1"
+    return f"{EXECUTION_WORKER_PREFIX}_{run_id}_{attempt}"
+
+
 _SECRET_PATTERNS = (
     re.compile(r"sb_secret_[A-Za-z0-9_\-]+"),
     re.compile(r"sb_publishable_[A-Za-z0-9_\-]+"),
@@ -114,6 +154,7 @@ class Config:
     max_batches: int = 10
     max_records: int = 1000
     mode: str = "run"
+    scope: str = DEFAULT_SCOPE
     reasons: tuple[str, ...] = DEFAULT_REASONS
     request_timeout: float = 20.0
     max_retries: int = 4
@@ -128,13 +169,30 @@ class Config:
     dry_run_sample: int = 20
     request_jitter: bool = True
 
+    def __post_init__(self) -> None:
+        # The all scope is defined by the wildcard reason, regardless of any
+        # WORKER_REASONS value inherited from the normal worker environment.
+        if self.scope == "all":
+            object.__setattr__(self, "reasons", (WILDCARD_REASON,))
+
     @property
     def dry_run(self) -> bool:
         return self.mode == "dry_run"
 
+    @property
+    def all_scope(self) -> bool:
+        return self.scope == "all"
+
+    @property
+    def use_failure_ledger(self) -> bool:
+        """All-scope scans unmatched_shares directly and never touches the ledger."""
+        return not self.all_scope
+
     def validate(self) -> None:
         if self.mode not in VALID_MODES:
             raise ValueError(f"mode must be one of {VALID_MODES}, got {self.mode!r}")
+        if self.scope not in VALID_SCOPES:
+            raise ValueError(f"scope must be one of {VALID_SCOPES}, got {self.scope!r}")
         if not self.supabase_url.startswith(("https://", "http://")):
             raise ValueError("SUPABASE_URL must start with https:// or http://")
         if not self.supabase_key:
@@ -160,6 +218,7 @@ class Config:
             "max_batches": self.max_batches,
             "max_records": self.max_records,
             "mode": self.mode,
+            "scope": self.scope,
             "reasons": list(self.reasons),
             "request_timeout": self.request_timeout,
             "max_retries": self.max_retries,
@@ -181,6 +240,9 @@ class Config:
         if _env_bool(env, "DRY_RUN"):
             mode = "dry_run"
 
+        scope = (env.get("SCOPE") or DEFAULT_SCOPE).strip().lower()
+        worker_name = execution_worker_name(scope, env)
+
         seed_raw = (env.get("CACHE_SEED_PATH") or "").strip()
         seed_path: Optional[Path] = Path(seed_raw) if seed_raw else DEFAULT_CACHE_SEED
         if seed_path is not None and not seed_path.exists():
@@ -192,12 +254,13 @@ class Config:
             supabase_url=(env.get("SUPABASE_URL") or "").strip().rstrip("/"),
             supabase_key=(env.get("SUPABASE_SECRET_KEY") or "").strip(),
             tmdb_api_key=(env.get("TMDB_API_KEY") or "").strip(),
-            worker_name=(env.get("WORKER_NAME") or "unmatched_enrichment").strip(),
+            worker_name=worker_name,
             batch_size=_env_int(env, "BATCH_SIZE", 100, 1, 500),
             max_batches=_env_int(env, "MAX_BATCHES", 10, 1, 1000),
             max_records=_env_int(env, "MAX_RECORDS", 1000, 1, 100000),
             mode=mode,
-            reasons=_env_reasons(env),
+            scope=scope,
+            reasons=(WILDCARD_REASON,) if scope == "all" else _env_reasons(env),
             request_timeout=_env_float(env, "REQUEST_TIMEOUT", 20.0, 1.0, 120.0),
             max_retries=_env_int(env, "MAX_RETRIES", 4, 0, 10),
             backoff_base=_env_float(env, "BACKOFF_BASE", 1.0, 0.1, 10.0),

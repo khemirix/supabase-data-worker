@@ -3,6 +3,13 @@ name: Supabase data worker
 on:
   workflow_dispatch:
     inputs:
+      scope:
+        description: "eligible (normal, default) | all (reprocess every unmatched row)"
+        type: choice
+        options:
+          - eligible
+          - all
+        default: eligible
       mode:
         description: "run | dry_run | pause | resume | status"
         type: choice
@@ -29,6 +36,8 @@ on:
     # Every 15 minutes, offset from the top of the hour. GitHub's scheduler is
     # best-effort and can delay or drop runs during high load at :00.
     # Each run is bounded and resumes from the Supabase checkpoint.
+    # Scheduled runs always use the normal "eligible" scope; the SCOPE env
+    # below forces it so the schedule can never start an all-records scan.
     - cron: "7,22,37,52 * * * *"
 
 permissions:
@@ -48,6 +57,8 @@ jobs:
       SUPABASE_SECRET_KEY: ${{ secrets.SUPABASE_SECRET_KEY }}
       TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
       WORKER_NAME: unmatched_enrichment
+      # Scheduled runs are ALWAYS eligible. Only a manual dispatch can choose "all".
+      SCOPE: ${{ github.event_name == 'schedule' && 'eligible' || (github.event.inputs.scope || 'eligible') }}
       MODE: ${{ github.event.inputs.mode || 'run' }}
       BATCH_SIZE: ${{ github.event.inputs.batch_size || '100' }}
       MAX_BATCHES: ${{ github.event.inputs.max_batches || '10' }}

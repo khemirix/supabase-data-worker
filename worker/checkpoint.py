@@ -50,6 +50,18 @@ class WorkerState:
         )
 
 
+def state_for_execution(scope: str, worker_name: str, loaded: WorkerState) -> WorkerState:
+    """Resolve the starting state for this execution.
+
+    An all-scope execution is a fresh full scan: it ignores any loaded cursor
+    and starts at id=0 in its own checkpoint namespace. Eligible executions
+    keep the original resume-from-checkpoint behavior.
+    """
+    if (scope or "").strip().lower() == "all":
+        return WorkerState(worker_name=worker_name, cursor_id=0, status="idle")
+    return loaded
+
+
 @dataclass
 class CheckpointStore:
     writer: DatabaseWriter

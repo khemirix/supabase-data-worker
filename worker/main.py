@@ -7,11 +7,17 @@ Modes (MODE env var or workflow input):
   resume   - clear paused status and run
   status   - print checkpoint + remaining workload, no writes
 
+Scopes (SCOPE env var or workflow input):
+  eligible - original scheduled-worker behavior; shared checkpoint and ledger
+  all      - fresh full scan of every unmatched row, in a per-execution
+             checkpoint namespace, with no shared failure-ledger access
+
 Safety:
   * Only configured reasons are touched (default tmdb_not_identified_no_api_key).
   * Every move goes through the existing atomic, idempotent RPC.
   * A failed record is recorded in the failure ledger and never blocks the batch.
   * The cursor is persisted after every batch and only moves forward.
+  * All-scope scans never read, clear, or write the shared failure ledger.
 """
 
 from __future__ import annotations
@@ -26,9 +32,9 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from .cache import TmdbCache
-from .checkpoint import CheckpointStore, RunStats, WorkerState
+from .checkpoint import CheckpointStore, RunStats, WorkerState, state_for_execution
 from .cleaner import clean_source_name, normalize_title, prepare_title
-from .config import Config
+from .config import Config, redact_text
 from .database_writer import DatabaseWriter
 from .http import HttpClient
 from .logging_utils import configure_logging
@@ -97,10 +103,14 @@ def _record_failure(
     dry_run: bool,
     stats: RunStats,
     logger: logging.Logger,
+    *,
+    use_failure_ledger: bool = True,
 ) -> None:
     share_key = str(prepared.row.get("share_key") or prepared.validation.share_key or "")
     stats.sample_error(share_key, error)
-    if dry_run or writer is None or not share_key:
+    # All-scope scanning is explicitly isolated from the shared failure ledger:
+    # it never reads, clears, or writes entries owned by the normal worker.
+    if dry_run or not use_failure_ledger or writer is None or not share_key:
         return
     try:
         writer.record_failure(share_key, dict(prepared.row), error, max_attempts)
@@ -152,6 +162,7 @@ def process_row(
                 writer, prepared, str(exc),
                 1 if not exc.transient else cfg.failure_max_attempts,
                 dry_run, stats, logger,
+                use_failure_ledger=cfg.use_failure_ledger,
             )
             return "temp_failure" if exc.transient else "perm_failure"
         stats.write_successes += 1
@@ -187,6 +198,7 @@ def process_row(
             writer, prepared, str(exc),
             cfg.failure_max_attempts if transient else 1,
             dry_run, stats, logger,
+            use_failure_ledger=cfg.use_failure_ledger,
         )
         logger.warning(
             "tmdb_error",
@@ -215,6 +227,7 @@ def process_row(
                 writer, prepared, str(exc),
                 1 if not exc.transient else cfg.failure_max_attempts,
                 dry_run, stats, logger,
+                use_failure_ledger=cfg.use_failure_ledger,
             )
             return "temp_failure" if exc.transient else "perm_failure"
         stats.write_successes += 1
@@ -222,7 +235,10 @@ def process_row(
             stats.not_found += 1
         elif outcome.status == "invalid_reason":
             stats.permanent_failures += 1
-            _record_failure(writer, prepared, f"invalid reason {reason}", 1, dry_run, stats, logger)
+            _record_failure(
+                writer, prepared, f"invalid reason {reason}", 1, dry_run, stats, logger,
+                use_failure_ledger=cfg.use_failure_ledger,
+            )
             return "perm_failure"
         return "marked_unmatched"
 
@@ -230,7 +246,10 @@ def process_row(
     validation = validate_match(match)
     if not validation.ok:
         stats.permanent_failures += 1
-        _record_failure(writer, prepared, "invalid match: " + ",".join(validation.errors), 1, dry_run, stats, logger)
+        _record_failure(
+            writer, prepared, "invalid match: " + ",".join(validation.errors), 1, dry_run, stats, logger,
+            use_failure_ledger=cfg.use_failure_ledger,
+        )
         return "perm_failure"
 
     media_type = str(match.get("media_type"))
@@ -256,6 +275,7 @@ def process_row(
             writer, prepared, str(exc),
             cfg.failure_max_attempts if exc.transient else 1,
             dry_run, stats, logger,
+            use_failure_ledger=cfg.use_failure_ledger,
         )
         logger.warning(
             "move_failed",
@@ -325,19 +345,26 @@ def _load_pending_work(
     cursor: int,
     reasons: Sequence[str],
     limit: int,
+    *,
+    use_failure_ledger: bool = True,
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[SupabaseError]]:
     """Read the failure ledger and next eligible batch without writing.
 
     A failure-ledger read error is returned to the caller instead of being
     silently treated as an empty ledger. The batch read is allowed to raise:
     an RPC error must fail the run, never look like an empty queue.
+
+    All-scope executions set use_failure_ledger=False: they scan
+    unmatched_shares directly and never touch the shared failure ledger.
     """
+    failures: List[Dict[str, Any]] = []
     ledger_error: Optional[SupabaseError] = None
-    try:
-        failures = writer.list_failures(limit)
-    except SupabaseError as exc:
-        failures = []
-        ledger_error = exc
+    if use_failure_ledger:
+        try:
+            failures = writer.list_failures(limit)
+        except SupabaseError as exc:
+            failures = []
+            ledger_error = exc
     batch = writer.fetch_batch(cursor, limit, reasons)
     return failures, batch, ledger_error
 
@@ -347,10 +374,16 @@ def _idle_stats(cfg: Config, cursor: int, cache: TmdbCache) -> RunStats:
     stats.checkpoint_position = cursor
     stats.cache = cache.stats()
     stats.finish()
-    stats.next_execution_recommendation = (
-        "No eligible records after the checkpoint and no retryable failures; "
-        "no database changes were made. The next scheduled run will check again."
-    )
+    if cfg.all_scope:
+        stats.next_execution_recommendation = (
+            "No unmatched records in the wildcard view; no database changes were made. "
+            "A new scope=all execution will start a fresh full scan."
+        )
+    else:
+        stats.next_execution_recommendation = (
+            "No eligible records after the checkpoint and no retryable failures; "
+            "no database changes were made. The next scheduled run will check again."
+        )
     return stats
 
 
@@ -406,7 +439,8 @@ def run_worker(
         # there is a batch or a retryable failure to work on, so an idle run
         # makes no database changes at all.
         failures, first_batch, ledger_error = _load_pending_work(
-            writer, cursor, cfg.reasons, cfg.batch_size
+            writer, cursor, cfg.reasons, cfg.batch_size,
+            use_failure_ledger=cfg.use_failure_ledger,
         )
         if not failures and not first_batch:
             if ledger_error is not None:
@@ -427,8 +461,9 @@ def run_worker(
         if checkpoint is not None:
             checkpoint.save(cursor, "running", state.stats, stats.run_id)
 
-    # Retry the failure ledger first, bounded to one batch.
-    if not cfg.dry_run and writer is not None:
+    # Retry the failure ledger first, bounded to one batch. All-scope runs
+    # never touch the shared ledger; they scan current unmatched rows directly.
+    if not cfg.dry_run and cfg.use_failure_ledger and writer is not None:
         for failure in failures:
             if stop_flag["stop"] or stats.records_processed >= cfg.max_records:
                 break
@@ -567,12 +602,24 @@ def _recommendation(cfg: Config, stats: RunStats, remaining: Optional[int], stop
     if cfg.dry_run:
         return "Dry run only: review the sample, then approve the first real run."
     if stopped:
-        return "Interrupted: the next run resumes from the saved checkpoint."
+        return "Interrupted: this execution resumes from its own saved checkpoint."
+    if cfg.all_scope:
+        if remaining == 0:
+            return "All currently present unmatched records were scanned; no rows remain in the wildcard view."
+        suffix = f"{remaining} unmatched records remain in the wildcard view. " if remaining is not None else ""
+        return (
+            suffix
+            + "Each new scope=all execution is a fresh full scan; dispatch another one to continue."
+        )
     if remaining == 0:
         return "No eligible records remain; scheduled runs will pick up new records."
     if remaining is not None:
         return f"{remaining} eligible records remain; the next scheduled run continues automatically."
     return "Run again to continue from the saved checkpoint."
+
+
+def _summary_cell(value: Any) -> str:
+    return str(value if value is not None else "").replace("|", "\\|").replace("\n", " ")
 
 
 def _write_step_summary(stats: RunStats, cfg: Config) -> None:
@@ -582,31 +629,56 @@ def _write_step_summary(stats: RunStats, cfg: Config) -> None:
     lines = [
         f"## Khemirix worker run `{stats.run_id}`",
         "",
-        f"Mode: **{cfg.mode}** · Worker: `{cfg.worker_name}`",
+        f"Mode: **{cfg.mode}** · Scope: **{cfg.scope}** · Worker: `{cfg.worker_name}`",
         "",
-        "| Metric | Value |",
-        "|---|---|",
-        f"| Records discovered | {stats.records_discovered} |",
-        f"| Records processed | {stats.records_processed} |",
-        f"| Movies matched | {stats.movies_matched} |",
-        f"| TV matched | {stats.tv_matched} |",
-        f"| Left unmatched | {stats.left_unmatched} |",
-        f"| Duplicates detected | {stats.duplicates_detected} |",
-        f"| Invalid records | {stats.invalid_records} |",
-        f"| Temporary failures | {stats.temporary_failures} |",
-        f"| Permanent failures | {stats.permanent_failures} |",
-        f"| Write successes | {stats.write_successes} |",
-        f"| Write failures | {stats.write_failures} |",
-        f"| Checkpoint position | {stats.checkpoint_position} |",
-        f"| Next recommendation | {stats.next_execution_recommendation} |",
     ]
+    if cfg.all_scope:
+        lines.extend(
+            [
+                "> All-scope execution: this checkpoint namespace is unique to this run "
+                "(run id + attempt). Every new execution starts a fresh full scan from "
+                "id=0. The shared normal-worker failure ledger is not used.",
+                "",
+            ]
+        )
+    lines.extend(
+        [
+            "| Metric | Value |",
+            "|---|---|",
+            f"| Mode | {_summary_cell(cfg.mode)} |",
+            f"| Scope | {_summary_cell(cfg.scope)} |",
+            f"| Execution worker | `{_summary_cell(cfg.worker_name)}` |",
+            f"| Reason filter | {_summary_cell(', '.join(cfg.reasons))} |",
+            f"| Records discovered | {stats.records_discovered} |",
+            f"| Records processed | {stats.records_processed} |",
+            f"| Movies matched | {stats.movies_matched} |",
+            f"| TV matched | {stats.tv_matched} |",
+            f"| Left unmatched | {stats.left_unmatched} |",
+            f"| Duplicates detected | {stats.duplicates_detected} |",
+            f"| Invalid records | {stats.invalid_records} |",
+            f"| Temporary failures | {stats.temporary_failures} |",
+            f"| Permanent failures | {stats.permanent_failures} |",
+            f"| Write successes | {stats.write_successes} |",
+            f"| Write failures | {stats.write_failures} |",
+            f"| Checkpoint position | {stats.checkpoint_position} |",
+            f"| Next recommendation | {_summary_cell(stats.next_execution_recommendation)} |",
+        ]
+    )
+    if stats.errors_sample:
+        lines.extend(["", "### Error sample", "", "| Share key | Error |", "|---|---|"])
+        for item in stats.errors_sample[:20]:
+            lines.append(
+                f"| `{_summary_cell(item.get('share_key'))}` | "
+                f"{_summary_cell(redact_text(item.get('error')))} |"
+            )
     if cfg.dry_run and stats.dry_run_sample:
         lines.extend(["", "### Dry-run sample", "", "| Share key | Title | Action | TMDB |", "|---|---|---|---|"])
         for item in stats.dry_run_sample:
             tmdb = item.get("tmdb_id")
             lines.append(
-                f"| `{item.get('share_key')}` | {item.get('cleaned_title')} | {item.get('action')} | "
-                f"{tmdb if tmdb else item.get('reason', '')} |"
+                f"| `{_summary_cell(item.get('share_key'))}` | {_summary_cell(item.get('cleaned_title'))} | "
+                f"{_summary_cell(item.get('action'))} | "
+                f"{_summary_cell(tmdb if tmdb else item.get('reason', ''))} |"
             )
     try:
         with open(path, "a", encoding="utf-8") as handle:
@@ -652,7 +724,7 @@ def main() -> int:
         writer = DatabaseWriter(supabase, logger=logger)
         checkpoint = CheckpointStore(writer, cfg.worker_name)
         try:
-            state = checkpoint.load()
+            state = state_for_execution(cfg.scope, cfg.worker_name, checkpoint.load())
         except SupabaseError as exc:
             logger.error(
                 "checkpoint_unavailable",
@@ -724,7 +796,8 @@ def main() -> int:
     if cfg.mode == "run" and cfg.input_file is None and writer is not None:
         try:
             pending_failures, pending_batch, ledger_error = _load_pending_work(
-                writer, state.cursor_id, cfg.reasons, 1
+                writer, state.cursor_id, cfg.reasons, 1,
+                use_failure_ledger=cfg.use_failure_ledger,
             )
         except SupabaseError as exc:
             logger.error(

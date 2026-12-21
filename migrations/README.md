@@ -38,7 +38,49 @@ select proname from pg_proc
 where pronamespace = 'public'::regnamespace and proname like 'worker_%';
 ```
 
+## 002_worker_reprocess_all.sql
+
+Optional for the scheduled worker; **required before using the GitHub Actions
+`scope=all` option**. It does not create, alter, drop, or truncate any table,
+policy, grant, trigger, or row. It does not touch any RPC other than:
+
+- `worker_fetch_batch(bigint, integer, text[])`
+- `worker_counts(text[])`
+
+Both are replaced with `CREATE OR REPLACE` using their exact existing
+signatures, `SECURITY DEFINER`, and `set search_path = public, pg_temp`. When
+`p_reasons` contains `'*'`, they include/count every row in
+`public.unmatched_shares` regardless of `reason`, including `reason IS NULL`.
+Without the wildcard, behavior is identical to migration 001. Ordering and
+pagination are unchanged, and the existing `service_role`-only grants/revokes
+are restated unchanged.
+
+### How to apply
+
+Supabase Dashboard → SQL Editor → paste the file contents → Run.
+
+```bash
+supabase db execute --file migrations/002_worker_reprocess_all.sql
+```
+
+Nothing is applied automatically by this repository or by GitHub Actions. Do
+not apply it to a production database until you have reviewed the change.
+
+### Verify
+
+```sql
+select worker_fetch_batch(0, 5, array['*']) as wildcard_batch;
+select worker_counts(array['*']) as wildcard_counts;
+select worker_fetch_batch(0, 5, array['tmdb_not_identified_no_api_key']) as normal_batch;
+```
+
 ### Rollback
+
+Re-run the two `CREATE OR REPLACE` statements from
+`001_worker_infrastructure.sql` to restore the original read RPCs. No data is
+affected. The worker-wide rollback below also removes these functions.
+
+### Rollback (full worker)
 
 Only if you need to remove the worker:
 
